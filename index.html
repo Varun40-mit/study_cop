@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Study Cop</title>
+<style>
+:root{--bg:#0e0e0e;--ink:#fff;--red:#e4002b;--grey:#8a8a8a;--green:#00c27a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column}
+header{padding:14px 16px;border-top:6px solid var(--red);display:flex;justify-content:space-between;align-items:center}
+h1{margin:0;font-size:26px;font-weight:800}
+#count{color:var(--red);font-weight:700}
+#cam{position:relative;margin:0 16px;border-radius:14px;overflow:hidden;background:#222;aspect-ratio:3/4;max-height:55vh}
+video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+#state{position:absolute;left:0;right:0;bottom:0;padding:10px 14px;font-weight:800;font-size:20px;background:rgba(0,0,0,.6)}
+#msg{margin:14px 16px;min-height:3.2em;font-size:20px;font-weight:700}
+#stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:0 16px}
+.s{background:#1b1b1b;border-radius:10px;padding:10px;text-align:center}
+.s b{display:block;font-size:26px}.s span{color:var(--grey);font-size:13px}
+#go{margin:16px;padding:16px;font-size:20px;font-weight:800;border:0;border-radius:12px;background:var(--red);color:#fff}
+#err{color:#ffb3b3;margin:0 16px 16px}
+</style>
+</head>
+<body>
+<header><h1>Study Cop 👮</h1><div id="count"></div></header>
+<div id="cam"><video id="v" playsinline muted></video><div id="state">Press Start</div></div>
+<div id="msg">Phone ni table meeda pettu, camera ninnu choodali. Start nokku.</div>
+<div id="stats">
+  <div class="s"><b id="focus">0</b><span>focus min</span></div>
+  <div class="s"><b id="away">0</b><span>away min</span></div>
+  <div class="s"><b id="shouts">0</b><span>shouts</span></div>
+</div>
+<button id="go">Start</button>
+<div id="err"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+{
+// ---- settings (change these) ----
+const AWAY_SEC = 60;        // shout after you leave the desk this long
+const PHONE_SEC = 8;        // shout after another phone is in your hand this long
+const PRAISE_MIN = 25;      // compliment after this many focused minutes
+const COOLDOWN = 20;        // seconds between shouts of the same type
+const EXAM = new Date(2026, 11, 24);
+
+const LINES = {
+  away: [
+    "Ekkadiki poyav ra? Books ikkade unnayi, nuvvu ledu!",
+    "Desk khaali ga undi. Exam ki {d} days matrame undi, gurthunda?",
+    "Fridge lo answers levu bro. Vachi kurcho!",
+    "Backpropagation ninnu wait chesthundi. Return ra!"
+  ],
+  phone: [
+    "Phone kinda pettu ra! Exam lo Instagram questions raavu!",
+    "Reels chusthe marks raavu bro. Phone DOWN!",
+    "Malli phone aa? Neural network kooda ninnu choosi navvuthundi.",
+    "Scroll aapu. Thirty marks target, gurthunda?"
+  ],
+  moved: [
+    "Nannu touch chesav ani naaku telusu. Kinda pettu!",
+    "Phone ethavu enduku? Chaduvu ra!"
+  ],
+  back: [
+    "Welcome back. {m} minutes waste chesav. Chala proud ga undi... ledu.",
+    "Oh vachava? {m} minutes ekkada? Exam ki {d} days matrame!"
+  ],
+  praise: [
+    "{f} minutes focus! Nijam ga nuvvena? Keep going ra!",
+    "Okay okay, impress chesav. Inka oka round cheyyi.",
+    "Wow, topper vibes. Kaani ippude aapaku!"
+  ]
+};
+
+const $ = id => document.getElementById(id);
+const v = $('v');
+let model, voice, last = {}, awaySince = null, phoneSince = null;
+let focusSec = 0, awaySec = 0, shouts = 0, streak = 0, hiddenAt = null, base = null, lastMove = 0;
+
+const daysLeft = () => Math.max(0, Math.ceil((EXAM - new Date()) / 864e5));
+$('count').textContent = `Exam: ${daysLeft()} days`;
+
+function pick(type, f = 0, m = 0) {
+  const arr = LINES[type];
+  return arr[Math.floor(Math.random() * arr.length)]
+    .replace('{d}', daysLeft()).replace('{f}', f).replace('{m}', m);
+}
+
+function say(type, opts = {}) {
+  const now = Date.now();
+  if (!opts.force && last[type] && now - last[type] < COOLDOWN * 1000) return;
+  last[type] = now;
+  const text = pick(type, opts.f, opts.m);
+  $('msg').textContent = text;
+  $('msg').style.color = type === 'praise' ? 'var(--green)' : 'var(--red)';
+  if (type !== 'praise') { shouts++; $('shouts').textContent = shouts; navigator.vibrate?.(400); }
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  if (voice) u.voice = voice;
+  u.lang = voice?.lang || 'en-IN';
+  u.rate = type === 'praise' ? 1 : 1.1;
+  u.pitch = type === 'praise' ? 1.1 : 0.8;
+  u.volume = 1;
+  speechSynthesis.speak(u);
+}
+
+function pickVoice() {
+  const vs = speechSynthesis.getVoices();
+  voice = vs.find(x => x.lang === 'en-IN') || vs.find(x => x.lang.startsWith('en')) || null;
+}
+speechSynthesis.onvoiceschanged = pickVoice;
+
+function setState(text, color) { $('state').textContent = text; $('state').style.color = color; }
+
+async function tick() {
+  if (document.hidden || !model) return;
+  let preds = [];
+  try { preds = await model.detect(v); } catch (e) { return; }
+  const person = preds.some(p => p.class === 'person' && p.score > 0.5);
+  const phone = preds.some(p => p.class === 'cell phone' && p.score > 0.45);
+  const now = Date.now();
+
+  if (!person) {
+    awaySince ??= now; phoneSince = null; streak = 0; awaySec++;
+    const gone = (now - awaySince) / 1000;
+    setState(`Away ${Math.round(gone)}s 👀`, 'var(--red)');
+    if (gone >= AWAY_SEC) say('away');
+  } else if (phone) {
+    awaySince = null; phoneSince ??= now; streak = 0;
+    const t = (now - phoneSince) / 1000;
+    setState(`Phone in hand ${Math.round(t)}s 📵`, 'var(--red)');
+    if (t >= PHONE_SEC) say('phone');
+  } else {
+    awaySince = null; phoneSince = null; focusSec++; streak++;
+    setState('Focused ✅', 'var(--green)');
+    if (streak > 0 && streak % (PRAISE_MIN * 60) === 0) say('praise', { force: true, f: Math.round(streak / 60) });
+  }
+  $('focus').textContent = Math.floor(focusSec / 60);
+  $('away').textContent = Math.floor(awaySec / 60);
+}
+
+// Phone (the camera) picked up or moved
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+  if (!base) { base = { x: a.x, y: a.y, z: a.z }; return; }
+  const d = Math.hypot(a.x - base.x, a.y - base.y, a.z - base.z);
+  const now = Date.now();
+  if (d > 3.5 && now - lastMove > 3000) { lastMove = now; say('moved'); }
+  if (d < 1) base = { x: a.x * .1 + base.x * .9, y: a.y * .1 + base.y * .9, z: a.z * .1 + base.z * .9 };
+}
+
+// Left the app (to scroll something else)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (hiddenAt) {
+    const m = Math.round((Date.now() - hiddenAt) / 60000);
+    awaySec += Math.round((Date.now() - hiddenAt) / 1000);
+    hiddenAt = null;
+    if (m >= 1) say('back', { force: true, m });
+    lockScreen();
+  }
+});
+
+async function lockScreen() { try { await navigator.wakeLock?.request('screen'); } catch (e) {} }
+
+$('go').addEventListener('click', async () => {
+  $('go').disabled = true; $('go').textContent = 'Loading...'; $('err').textContent = '';
+  try {
+    if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) {
+      try { await DeviceMotionEvent.requestPermission(); } catch (e) {}
+    }
+    window.addEventListener('devicemotion', onMotion);
+    pickVoice();
+    speechSynthesis.speak(new SpeechSynthesisUtterance(' '));
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 }, audio: false });
+    v.srcObject = stream; await v.play();
+    setState('Loading brain...', 'var(--grey)');
+    model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
+    await lockScreen();
+    $('go').style.display = 'none';
+    $('msg').textContent = 'Watching you. Chaduvu ra! 👮'; $('msg').style.color = 'var(--ink)';
+    setInterval(tick, 1000);
+  } catch (e) {
+    $('err').textContent = 'Error: ' + e.message + ' (open it from an https:// link and allow the camera)';
+    $('go').disabled = false; $('go').textContent = 'Start';
+  }
+});
+}
+</script>
+</body>
+</html>
